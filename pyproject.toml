@@ -5,10 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "subnet-replay"
 version = "0.1.0"
-description = "Deterministic multi-subnet Bittensor trace recording, redaction, OpenTelemetry export, and offline CI replay"
+description = "Deterministic multi-subnet Bittensor trace recording, redaction, OpenTelemetry export, diffing, assertions, and offline CI replay"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+
+[project.scripts]
+subnet-replay = "subnet_replay.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
