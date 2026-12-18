@@ -11,24 +11,35 @@ Each record is a mapping (or a dataclass such as
 ``subnet_uid``, ``operation``, ``status_code``
     Optional labels shown in their own columns. A ``status_code >= 400``
     marks the bar as an error.
+``cost_usd``
+    Optional finite non-negative cost as an ``int``, ``float``, ``str`` or
+    ``Decimal``, summed exactly per operation. Floats are converted through
+    their shortest ``repr``.
 
 Any other fields are listed as ``key=value`` pairs in a final column. Bars are
 positioned relative to the earliest start, as percentages of the overall time
-span. Every rendered value, including the title, passes through
+span. Below the waterfall, a per-operation table (sorted by operation name)
+shows call and error counts, total, mean and max latency, and total cost.
+Every rendered value, including the title, passes through
 :func:`html.escape`, and the page carries no external scripts, styles, or other
 resources, so the same inputs always produce byte-identical, inert HTML.
 """
 from __future__ import annotations
 
 import dataclasses
+import decimal
 import html
 import math
+from decimal import Decimal
 from typing import Any, Iterable, Mapping
 
 __all__ = ["render_trace_timeline_html"]
 
 _LABEL_FIELDS = ("subnet_uid", "operation", "status_code")
 _TIMING_FIELDS = ("start_ms", "latency_ms")
+
+# Cost sums never round in this context, whatever the caller's global context.
+_EXACT = decimal.Context(prec=decimal.MAX_PREC)
 
 _STYLE = """\
 body{font-family:system-ui,sans-serif;margin:1.5rem;color:#222}
@@ -39,6 +50,7 @@ td.lane{width:40%}
 .track{position:relative;height:1rem;background:#f3f3f3}
 .bar{position:absolute;top:0;height:100%;min-width:1px;background:#4a7bd0}
 .bar.error{background:#d04a4a}
+td.error{color:#b02a2a;font-weight:bold}
 code{font-size:.85em}"""
 
 
@@ -73,7 +85,7 @@ def render_trace_timeline_html(records: Iterable[Any], *, title: str = "Subnet R
         total = max(start + latency for start, latency in spans) - origin
         lines.append(f'<p class="summary">{_plural(len(rows), "record")}, total span {_fmt_ms(total)} ms</p>')
         lines += [
-            "<table>",
+            '<table class="waterfall">',
             "<thead><tr><th>#</th><th>Subnet</th><th>Operation</th><th>Status</th>"
             "<th>Offset (ms)</th><th>Latency (ms)</th><th>Waterfall</th><th>Fields</th></tr></thead>",
             "<tbody>",
@@ -81,6 +93,7 @@ def render_trace_timeline_html(records: Iterable[Any], *, title: str = "Subnet R
         for index, (row, (start, latency)) in enumerate(zip(rows, spans)):
             lines.append(_render_row(index, row, start - origin, latency, total))
         lines += ["</tbody>", "</table>"]
+        lines += _operations_section(rows, spans)
     lines += ["</body>", "</html>"]
     return "\n".join(lines) + "\n"
 
@@ -117,12 +130,71 @@ def _number(value: Any, field: str, index: int) -> float:
     return float(value)
 
 
+def _cost(row: Mapping[str, Any], index: int) -> Decimal:
+    """Return the row's ``cost_usd`` as an exact decimal (``0`` when absent)."""
+    value = row.get("cost_usd")
+    if value is None:
+        return Decimal(0)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise ValueError(f"record {index}: 'cost_usd' must be a number")
+    try:
+        cost = Decimal(repr(value)) if isinstance(value, float) else Decimal(value)
+    except decimal.InvalidOperation:
+        raise ValueError(f"record {index}: 'cost_usd' must be a number") from None
+    if not cost.is_finite():
+        raise ValueError(f"record {index}: 'cost_usd' must be finite")
+    if cost < 0:
+        raise ValueError(f"record {index}: 'cost_usd' must be non-negative")
+    return cost
+
+
+def _is_error(row: Mapping[str, Any]) -> bool:
+    status = row.get("status_code")
+    return isinstance(status, int) and not isinstance(status, bool) and status >= 400
+
+
+def _operations_section(rows: list[Mapping[str, Any]], spans: list[tuple[float, float]]) -> list[str]:
+    """Render the per-operation table of call, error, latency and cost totals."""
+    stats: dict[str, dict[str, Any]] = {}
+    for index, (row, (_, latency)) in enumerate(zip(rows, spans)):
+        operation = row.get("operation")
+        entry = stats.setdefault(
+            "" if operation is None else str(operation),
+            {"calls": 0, "errors": 0, "latency": 0.0, "max": 0.0, "cost": Decimal(0)},
+        )
+        entry["calls"] += 1
+        entry["errors"] += _is_error(row)
+        entry["latency"] += latency
+        entry["max"] = max(entry["max"], latency)
+        entry["cost"] = _EXACT.add(entry["cost"], _cost(row, index))
+
+    lines = [
+        "<h2>Per-operation summary</h2>",
+        '<table class="operations">',
+        "<thead><tr><th>Operation</th><th>Calls</th><th>Errors</th><th>Total latency (ms)</th>"
+        "<th>Mean latency (ms)</th><th>Max latency (ms)</th><th>Total cost (USD)</th></tr></thead>",
+        "<tbody>",
+    ]
+    for operation, entry in sorted(stats.items()):
+        error_class = ' class="num error"' if entry["errors"] else ' class="num"'
+        cells = [
+            f"<td>{_escape(operation)}</td>",
+            f'<td class="num">{entry["calls"]}</td>',
+            f'<td{error_class}>{entry["errors"]}</td>',
+            f'<td class="num">{_fmt_ms(entry["latency"])}</td>',
+            f'<td class="num">{_fmt_ms(entry["latency"] / entry["calls"])}</td>',
+            f'<td class="num">{_fmt_ms(entry["max"])}</td>',
+            f'<td class="num">{entry["cost"]:f}</td>',
+        ]
+        lines.append("<tr>" + "".join(cells) + "</tr>")
+    lines += ["</tbody>", "</table>"]
+    return lines
+
+
 def _render_row(index: int, row: Mapping[str, Any], offset: float, latency: float, total: float) -> str:
     left = offset / total * 100 if total > 0 else 0.0
     width = latency / total * 100 if total > 0 else 0.0
-    status = row.get("status_code")
-    is_error = isinstance(status, int) and not isinstance(status, bool) and status >= 400
-    bar_class = "bar error" if is_error else "bar"
+    bar_class = "bar error" if _is_error(row) else "bar"
     operation = row.get("operation")
     tooltip = _escape(f"{'' if operation is None else operation} +{_fmt_ms(offset)} ms, {_fmt_ms(latency)} ms")
     extras = " ".join(

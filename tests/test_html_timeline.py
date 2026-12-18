@@ -1,9 +1,11 @@
 import math
 import re
+from decimal import Decimal
 
 import pytest
 
 from subnet_replay.html_timeline import render_trace_timeline_html
+from subnet_replay.jsonl_io import load_trace_jsonl
 from subnet_replay.trace import TraceRecord
 
 
@@ -14,8 +16,17 @@ def rec(operation, latency_ms, start_ms=None, **extra):
     return record
 
 
+def table_rows(page, table_class):
+    table = re.search(rf'<table class="{table_class}">.*?</table>', page, re.S).group(0)
+    return re.findall(r"<tr><td.*?</tr>", table)
+
+
 def body_rows(page):
-    return re.findall(r"<tr><td.*?</tr>", page)
+    return table_rows(page, "waterfall")
+
+
+def operation_cells(page):
+    return [re.findall(r"<td[^>]*>(.*?)</td>", row) for row in table_rows(page, "operations")]
 
 
 def bar_styles(page):
@@ -86,7 +97,8 @@ def test_zero_total_span_renders_zero_width_bars():
 def test_empty_records_render_placeholder():
     page = render_trace_timeline_html([])
     assert '<p class="empty">No records.</p>' in page
-    assert "<table>" not in page
+    assert "<table" not in page
+    assert "Per-operation summary" not in page
     assert page.endswith("</body>\n</html>\n")
 
 
@@ -188,3 +200,80 @@ def test_negative_latency_raises():
 def test_invalid_start_raises(start):
     with pytest.raises(ValueError, match="start_ms"):
         render_trace_timeline_html([{"operation": "a", "latency_ms": 1, "start_ms": start}])
+
+
+def test_operations_table_aggregates_calls_errors_latency_and_cost():
+    records = [
+        rec("quote", 10, subnet_uid=76, status_code=200, cost_usd=0.1),
+        rec("fill", 30, subnet_uid=76, status_code=503, cost_usd="0.25"),
+        rec("quote", 20, subnet_uid=1, status_code=429, cost_usd=0.2),
+        rec("quote", 0, subnet_uid=1, status_code=200),
+    ]
+    page = render_trace_timeline_html(records)
+    assert "<h2>Per-operation summary</h2>" in page
+    assert operation_cells(page) == [
+        ["fill", "1", "1", "30.00", "30.00", "30.00", "0.25"],
+        ["quote", "3", "1", "30.00", "10.00", "20.00", "0.3"],
+    ]
+
+
+def test_operations_table_marks_error_counts():
+    page = render_trace_timeline_html([rec("ok", 1, status_code=200), rec("bad", 1, status_code=500)])
+    rows = table_rows(page, "operations")
+    assert '<td class="num error">1</td>' in rows[0]
+    assert '<td class="num error">' not in rows[1]
+
+
+def test_operations_table_groups_missing_operation_and_stringifies_keys():
+    page = render_trace_timeline_html([{"latency_ms": 4}, rec(None, 2), rec(7, 1), rec("7", 3)])
+    assert operation_cells(page) == [
+        ["", "2", "0", "6.00", "3.00", "4.00", "0"],
+        ["7", "2", "0", "4.00", "2.00", "3.00", "0"],
+    ]
+
+
+def test_operations_table_escapes_operation_names():
+    page = render_trace_timeline_html([rec("<b>&", 1)])
+    assert operation_cells(page)[0][0] == "&lt;b&gt;&amp;"
+
+
+def test_cost_sums_are_exact_for_all_numeric_types():
+    costs = [0.1, 0.2, "0.0000001", Decimal("1E+2"), 3]
+    page = render_trace_timeline_html([rec("a", 1, cost_usd=cost) for cost in costs])
+    assert operation_cells(page)[0][-1] == "103.3000001"
+
+
+def test_trace_record_costs_are_summed_per_operation():
+    records = [TraceRecord(76, "quote", "d1", 200, 30.0, 0.01), TraceRecord(76, "quote", "d2", 500, 10.0, 0.02)]
+    assert operation_cells(render_trace_timeline_html(records)) == [
+        ["quote", "2", "1", "40.00", "20.00", "30.00", "0.03"],
+    ]
+
+
+@pytest.mark.parametrize("cost, message", [
+    ("abc", "must be a number"),
+    (True, "must be a number"),
+    ([1], "must be a number"),
+    (math.nan, "must be finite"),
+    ("inf", "must be finite"),
+    (-0.5, "must be non-negative"),
+])
+def test_invalid_cost_raises(cost, message):
+    with pytest.raises(ValueError, match=f"record 1: 'cost_usd' {message}"):
+        render_trace_timeline_html([rec("a", 1), rec("b", 1, cost_usd=cost)])
+
+
+def test_renders_spans_loaded_from_jsonl():
+    lines = [
+        '{"operation": "chat", "subnet_uid": 1, "status_code": 200, "start_ms": 0, "latency_ms": 40, "cost_usd": 0.5}',
+        "",
+        '{"operation": "quote", "subnet_uid": 76, "status_code": 504, "start_ms": 40, "latency_ms": 60}',
+    ]
+    page = render_trace_timeline_html(load_trace_jsonl(lines))
+    assert "2 records, total span 100.00 ms" in page
+    assert bar_styles(page) == [(0.0, 40.0), (40.0, 60.0)]
+    assert 'class="bar error"' in body_rows(page)[1]
+    assert operation_cells(page) == [
+        ["chat", "1", "0", "40.00", "40.00", "40.00", "0.5"],
+        ["quote", "1", "1", "60.00", "60.00", "60.00", "0"],
+    ]
