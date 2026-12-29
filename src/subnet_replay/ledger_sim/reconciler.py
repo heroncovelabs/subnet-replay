@@ -22,8 +22,9 @@ Expected tables::
     webhook_outbox(escrow_id TEXT NOT NULL, event_type TEXT NOT NULL, ...,
                    UNIQUE(escrow_id, event_type))  -- optional
 
-``webhook_outbox`` columns ``status``, ``payload_json`` and ``created_at_s``
-are filled in when present.
+``webhook_outbox`` columns ``event_id``, ``status``, ``payload_json``,
+``next_attempt_at_s`` and ``created_at_s`` are filled in when present; the
+``event_id`` matches the one :class:`WebhookQueue` would assign.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ from pathlib import Path
 from .clock_and_retry import is_lease_expired
 from .ledger_store import LedgerStore
 from .state_machine import TERMINAL_STATES, EscrowState, require_transition
+from .webhook_queue import webhook_event_id
 
 __all__ = ["ReconcileReport", "reconcile_database"]
 
@@ -119,12 +121,14 @@ def _enqueue_missing_webhooks(conn: sqlite3.Connection, now_s: float) -> list[st
     for escrow_id, state in missing:
         event_type = f"escrow.{state}"
         optional = {
+            "event_id": webhook_event_id(escrow_id, event_type),
             "status": "pending",
             "payload_json": json.dumps(
                 {"escrow_id": escrow_id, "event_type": event_type, "state": state},
                 sort_keys=True,
                 separators=(",", ":"),
             ),
+            "next_attempt_at_s": now_s,
             "created_at_s": now_s,
         }
         values = {"escrow_id": escrow_id, "event_type": event_type}
@@ -133,8 +137,11 @@ def _enqueue_missing_webhooks(conn: sqlite3.Connection, now_s: float) -> list[st
         marks = ", ".join("?" for _ in values)
         conn.execute("BEGIN IMMEDIATE")
         try:
+            # Only the (escrow_id, event_type) conflict is ignored; any other
+            # constraint failure must surface instead of silently dropping the event.
             cursor = conn.execute(
-                f"INSERT OR IGNORE INTO webhook_outbox ({names}) VALUES ({marks})",
+                f"INSERT INTO webhook_outbox ({names}) VALUES ({marks})"
+                " ON CONFLICT (escrow_id, event_type) DO NOTHING",
                 tuple(values.values()),
             )
             conn.execute("COMMIT")
