@@ -6,6 +6,7 @@ import pytest
 
 from subnet_replay.ledger_sim.ledger_store import LedgerStore
 from subnet_replay.ledger_sim.reconciler import ReconcileReport, reconcile_database
+from subnet_replay.ledger_sim.webhook_queue import WebhookQueue, webhook_event_id
 
 NOW = 1_700_000_000.0
 BUYER = "buyer:alice"
@@ -177,6 +178,27 @@ def test_missing_terminal_webhooks_are_recovered_idempotently(db_path):
     ]
     entries_after = conn.execute("SELECT COUNT(*) FROM ledger_entries").fetchone()[0]
     assert entries_after == entries_before
+    conn.close()
+
+
+def test_missing_webhook_is_recovered_into_canonical_outbox(tmp_path):
+    path = tmp_path / "canonical.db"
+    conn = sqlite3.connect(path)
+    _create_schema(conn, with_outbox=False)
+    WebhookQueue(conn, secret="whsec").init_schema()
+    _add_escrow(conn, "paid", "settled_paid")
+    conn.close()
+
+    assert reconcile_database(path, now_s=NOW).webhooks_enqueued == ("paid",)
+    assert reconcile_database(path, now_s=NOW).webhooks_enqueued == ()
+
+    conn = sqlite3.connect(path)
+    queue = WebhookQueue(conn, secret="whsec")
+    (event,) = queue.list_events()
+    assert event.event_id == webhook_event_id("paid", "escrow.settled_paid")
+    assert (event.status, event.attempts, event.next_attempt_at_s) == ("pending", 0, NOW)
+    replayed = queue.enqueue("paid", "escrow.settled_paid", {"other": 1}, NOW + 5)
+    assert replayed == event
     conn.close()
 
 

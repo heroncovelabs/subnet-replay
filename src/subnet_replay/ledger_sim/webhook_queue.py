@@ -35,6 +35,7 @@ __all__ = [
     "STATUS_PENDING",
     "WebhookEvent",
     "WebhookQueue",
+    "webhook_event_id",
 ]
 
 SIGNATURE_HEADER = "X-Ormas-Signature"
@@ -82,7 +83,7 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _event_id(escrow_id: str, event_type: str) -> str:
+def webhook_event_id(escrow_id: str, event_type: str) -> str:
     """Deterministic id so a replayed enqueue maps to the same row."""
     key = _canonical_json([escrow_id, event_type])
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -141,7 +142,7 @@ class WebhookQueue:
                 f"INSERT OR IGNORE INTO webhook_outbox ({_COLUMNS})"
                 " VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?)",
                 (
-                    _event_id(escrow_id, event_type),
+                    webhook_event_id(escrow_id, event_type),
                     escrow_id,
                     event_type,
                     payload_json,
